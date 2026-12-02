@@ -83,10 +83,24 @@ jobs:
       - name: Build app
         shell: pwsh
         run: |
-          cmake -S linux -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build --parallel
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Surface compiler errors as annotations (readable without log access)
+          function Report($log) {
+            $lines = Get-Content $log | Where-Object { $_ -match '(error|Error|CMake Error|fatal)' } | Select-Object -First 30
+            $i = 0
+            foreach ($l in $lines) {
+              $msg = $l -replace '%','%25' -replace "`r",'' -replace "`n",' '
+              if ($i -lt 10) { Write-Host "::error::$msg" }
+              elseif ($i -lt 20) { Write-Host "::warning::$msg" }
+              else { Write-Host "::notice::$msg" }
+              $i++
+            }
+          }
+          cmake -S linux -B build -G Ninja -DCMAKE_BUILD_TYPE=Release *> cfg.log
+          $rc = $LASTEXITCODE; Get-Content cfg.log
+          if ($rc -ne 0) { Report cfg.log; exit $rc }
+          cmake --build build --parallel -- -k 0 *> build.log
+          $rc = $LASTEXITCODE; Get-Content build.log
+          if ($rc -ne 0) { Report build.log; exit $rc }
 
       - name: Package
         shell: pwsh
