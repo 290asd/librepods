@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <setupapi.h>
+#include <winioctl.h>
 
 #include "../../../windows/driver/lpl2cap_public.h"
 
