@@ -1,0 +1,109 @@
+name: Windows build
+
+on:
+  push:
+    paths:
+      - 'windows/**'
+      - 'linux/**'
+      - '.github/workflows/ci-windows.yml'
+  pull_request:
+    paths:
+      - 'windows/**'
+      - 'linux/**'
+      - '.github/workflows/ci-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      QT_VERSION: '6.8.3'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Check WDK
+        shell: pwsh
+        run: |
+          $km = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' -Directory |
+                Where-Object { Test-Path (Join-Path $_.FullName 'km\wdm.h') } |
+                Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $km) { throw 'WDK headers not found on this runner image' }
+          Write-Host "WDK include: $($km.FullName)"
+          $wdkBin = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Directory |
+                    Where-Object { Test-Path (Join-Path $_.FullName 'x86\Inf2Cat.exe') } |
+                    Sort-Object Name -Descending | Select-Object -First 1
+          "WDK_BIN=$($wdkBin.FullName)" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Build driver
+        shell: pwsh
+        run: |
+          msbuild windows\driver\lpl2cap.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build lpsetup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          cl /nologo /W4 /O2 /DUNICODE /D_UNICODE windows\setup\lpsetup.c /Fe:dist\lpsetup.exe /Fo:windows\setup\
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Sign driver package (test certificate)
+        shell: pwsh
+        run: |
+          $out = New-Item -ItemType Directory -Force dist\driver
+          $sys = Get-ChildItem windows\driver -Recurse -Filter lpl2cap.sys | Where-Object FullName -like '*\x64\Release\*' | Select-Object -First 1
+          $inf = Get-ChildItem windows\driver -Recurse -Filter lpl2cap.inf | Where-Object FullName -like '*\x64\Release\*' | Select-Object -First 1
+          if (-not $sys -or -not $inf) { throw 'Driver build outputs not found' }
+          Copy-Item $sys.FullName, $inf.FullName $out
+          Get-Content (Join-Path $out 'lpl2cap.inf') | Select-String 'DriverVer|KmdfLibraryVersion|NTamd64'
+
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=LibrePods Test Signing' `
+                    -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(5)
+          Export-Certificate -Cert $cert -FilePath (Join-Path $out 'librepods-test.cer') | Out-Null
+
+          signtool sign /fd sha256 /sha1 $cert.Thumbprint /td sha256 /tr http://timestamp.digicert.com (Join-Path $out 'lpl2cap.sys')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:WDK_BIN\x86\Inf2Cat.exe" /driver:$($out.FullName) /os:10_X64,10_RS3_X64 /uselocaltime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          signtool sign /fd sha256 /sha1 $cert.Thumbprint /td sha256 /tr http://timestamp.digicert.com (Join-Path $out 'lpl2cap.cat')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          modules: qtconnectivity
+          cache: true
+
+      - name: Build app
+        shell: pwsh
+        run: |
+          cmake -S linux -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item build\librepods.exe, build\librepods-ctl.exe dist\
+          Get-ChildItem build -Filter *.qm -Recurse | ForEach-Object {
+            New-Item -ItemType Directory -Force dist\translations | Out-Null
+            Copy-Item $_.FullName dist\translations\
+          }
+          windeployqt --release --qmldir linux --no-compiler-runtime dist\librepods.exe
+          windeployqt --release --no-compiler-runtime dist\librepods-ctl.exe
+          # MSVC runtime next to the exe so no redistributable install is needed
+          $crt = Get-ChildItem "$env:VCToolsRedistDir\x64" -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          Copy-Item "$($crt.FullName)\*.dll" dist\
+          Copy-Item windows\installer\install.ps1, windows\installer\uninstall.ps1, windows\README.md dist\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: librepods-windows-x64
+          path: dist

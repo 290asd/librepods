@@ -19,17 +19,34 @@
 
 #include "airpods_packets.h"
 #include "logger.h"
+#ifdef Q_OS_WIN
+#include "platform/win/mediacontroller.h"
+#include "platform/win/winl2capsocket.h"
+#include "platform/win/winbluetooth.h"
+using BtSocket = WinL2capSocket;
+#else
 #include "media/mediacontroller.h"
+using BtSocket = QBluetoothSocket;
+#endif
 #include "trayiconmanager.h"
 #include "enums.h"
 #include "battery.hpp"
+#ifdef Q_OS_WIN
+#include "platform/win/BluetoothMonitor.h"
+#include "platform/win/autostartmanager.hpp"
+#else
 #include "BluetoothMonitor.h"
 #include "autostartmanager.hpp"
+#endif
 #include "deviceinfo.hpp"
 #include "ble/blemanager.h"
 #include "ble/bleutils.h"
 #include "QRCodeImageProvider.hpp"
+#ifdef Q_OS_WIN
+#include "platform/win/systemsleepmonitor.hpp"
+#else
 #include "systemsleepmonitor.hpp"
+#endif
 
 using namespace AirpodsTrayApp::Enums;
 
@@ -94,9 +111,7 @@ public:
         monitor->checkAlreadyConnectedDevices();
         LOG_INFO("AirPodsTrayApp initialized");
 
-        QBluetoothLocalDevice localDevice;
-
-        const QList<QBluetoothAddress> connectedDevices = localDevice.connectedDevices();
+        const QList<QBluetoothAddress> connectedDevices = connectedBluetoothDevices();
         for (const QBluetoothAddress &address : connectedDevices) {
             QBluetoothDeviceInfo device(address, "", 0);
             if (isAirPodsDevice(device)) {
@@ -153,7 +168,22 @@ private:
 
     bool isAirPodsDevice(const QBluetoothDeviceInfo &device)
     {
+#ifdef Q_OS_WIN
+        // No SDP UUIDs without a profile driver; match by name / known address.
+        return WinBluetooth::isAirPodsCandidate(device.address());
+#else
         return device.serviceUuids().contains(QBluetoothUuid("74ec2172-0bad-4d01-8f77-997b2be0722a"));
+#endif
+    }
+
+    static QList<QBluetoothAddress> connectedBluetoothDevices()
+    {
+#ifdef Q_OS_WIN
+        return WinBluetooth::connectedDevices();
+#else
+        QBluetoothLocalDevice localDevice;
+        return localDevice.connectedDevices();
+#endif
     }
 
     void notifyAndroidDevice()
@@ -605,6 +635,12 @@ private slots:
             LOG_INFO("Already connected to the device: " << device.name());
             return;
         }
+        if (socket && socket->state() == QBluetoothSocket::SocketState::ConnectingState &&
+            socket->peerAddress() == device.address())
+        {
+            LOG_INFO("Connection to the device already in progress: " << device.name());
+            return;
+        }
 
         LOG_INFO("Connecting to device: " << device.name());
 
@@ -616,13 +652,14 @@ private slots:
             socket = nullptr;
         }
 
-        QBluetoothSocket *localSocket = new QBluetoothSocket(QBluetoothServiceInfo::L2capProtocol);
+        BtSocket *localSocket = new BtSocket(QBluetoothServiceInfo::L2capProtocol);
         socket = localSocket;
 
         // Connection handler
-        auto handleConnection = [this, localSocket]()
+        auto handleConnection = [this, localSocket, device]()
         {
-            connect(localSocket, &QBluetoothSocket::readyRead, this, [this, localSocket]()
+            m_settings->setValue("DeviceInfo/bluetoothAddress", device.address().toString());
+            connect(localSocket, &BtSocket::readyRead, this, [this, localSocket]()
                     {
             QByteArray data = localSocket->readAll();
             QMetaObject::invokeMethod(this, "parseData", Qt::QueuedConnection, Q_ARG(QByteArray, data));
@@ -634,6 +671,15 @@ private slots:
         auto handleError = [this, device, localSocket](QBluetoothSocket::SocketError error)
         {
             LOG_ERROR("Socket error: " << error << ", " << localSocket->errorString());
+#ifdef Q_OS_WIN
+            if (error == QBluetoothSocket::SocketError::UnsupportedProtocolError)
+            {
+                trayManager->showNotification(
+                    tr("LibrePods driver missing"),
+                    tr("Install the LibrePods L2CAP driver to control your AirPods."));
+                return; // retrying cannot help
+            }
+#endif
 
             static int retryCount = 0;
             if (retryCount < m_retryAttempts)
@@ -650,8 +696,8 @@ private slots:
             }
         };
 
-        connect(localSocket, &QBluetoothSocket::connected, this, handleConnection);
-        connect(localSocket, QOverload<QBluetoothSocket::SocketError>::of(&QBluetoothSocket::errorOccurred),
+        connect(localSocket, &BtSocket::connected, this, handleConnection);
+        connect(localSocket, &BtSocket::errorOccurred,
                 this, handleError);
 
         localSocket->connectToService(device.address(), QBluetoothUuid("74ec2172-0bad-4d01-8f77-997b2be0722a"));
@@ -775,8 +821,8 @@ private slots:
         {
             phoneAddress = QBluetoothAddress(env.value("PHONE_MAC_ADDRESS"));
         }
-        phoneSocket = new QBluetoothSocket(QBluetoothServiceInfo::L2capProtocol);
-        connect(phoneSocket, &QBluetoothSocket::connected, this, [this]() {
+        phoneSocket = new BtSocket(QBluetoothServiceInfo::L2capProtocol);
+        connect(phoneSocket, &BtSocket::connected, this, [this]() {
             LOG_INFO("Connected to phone");
             if (!lastBatteryStatus.isEmpty()) {
                 phoneSocket->write(lastBatteryStatus);
@@ -788,7 +834,7 @@ private slots:
             }
         });
 
-        connect(phoneSocket, QOverload<QBluetoothSocket::SocketError>::of(&QBluetoothSocket::errorOccurred), this, [this](QBluetoothSocket::SocketError error) {
+        connect(phoneSocket, &BtSocket::errorOccurred, this, [this](QBluetoothSocket::SocketError error) {
             LOG_ERROR("Phone socket error: " << error << ", " << phoneSocket->errorString());
         });
 
@@ -848,11 +894,13 @@ private slots:
             if (socket && socket->isOpen()) {
                 socket->close();
                 LOG_INFO("Disconnected from AirPods");
+#ifndef Q_OS_WIN
                 QProcess process;
                 process.start("bluetoothctl", QStringList() << "disconnect" << m_deviceInfo->bluetoothAddress());
                 process.waitForFinished();
                 QString output = process.readAllStandardOutput().trimmed();
                 LOG_INFO("Bluetoothctl output: " << output);
+#endif
                 isConnectedLocally = false;
                 CrossDevice.isAvailable = true;
             }
@@ -920,14 +968,17 @@ public:
 
         if (force) {
             LOG_INFO("Forcing connection to AirPods");
+#ifdef Q_OS_WIN
+            LOG_WARN("Forcing an audio connection is not supported on Windows");
+#else
             QProcess process;
             process.start("bluetoothctl", QStringList() << "connect" << m_deviceInfo->bluetoothAddress());
             process.waitForFinished();
             QString output = process.readAllStandardOutput().trimmed();
             LOG_INFO("Bluetoothctl output: " << output);
+#endif
         }
-        QBluetoothLocalDevice localDevice;
-        const QList<QBluetoothAddress> connectedDevices = localDevice.connectedDevices();
+        const QList<QBluetoothAddress> connectedDevices = connectedBluetoothDevices();
         for (const QBluetoothAddress &address : connectedDevices) {
             QBluetoothDeviceInfo device(address, "", 0);
             LOG_DEBUG("Connected device: " << device.name() << " (" << device.address().toString() << ")");
@@ -971,8 +1022,8 @@ signals:
     void hearingAidEnabledChanged(bool enabled);
 
 private:
-    QBluetoothSocket *socket = nullptr;
-    QBluetoothSocket *phoneSocket = nullptr;
+    BtSocket *socket = nullptr;
+    BtSocket *phoneSocket = nullptr;
     QByteArray lastBatteryStatus;
     QByteArray lastEarDetectionStatus;
     MediaController* mediaController;

@@ -1,4 +1,11 @@
+#include <QtGlobal>
+#ifdef Q_OS_WIN
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <openssl/aes.h>
+#endif
 #include "deviceinfo.hpp"
 #include "bleutils.h"
 #include <QDebug>
@@ -53,6 +60,47 @@ bool BLEUtils::isValidIrkRpa(const QByteArray &irk, const QString &rpa)
     return verifyRPA(rpa, irk);
 }
 
+namespace {
+// Single-block AES-128 (ECB). CBC with a zero IV over one block, as used by
+// decryptLastBytes(), is the same operation.
+bool aes128Block(const unsigned char *key, const unsigned char *in, unsigned char *out, bool encrypt)
+{
+#ifdef Q_OS_WIN
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) == 0 &&
+        BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_ECB,
+                          sizeof(BCRYPT_CHAIN_MODE_ECB), 0) == 0 &&
+        BCryptGenerateSymmetricKey(alg, &hKey, nullptr, 0, (PUCHAR)key, 16, 0) == 0)
+    {
+        ULONG done = 0;
+        NTSTATUS st = encrypt
+            ? BCryptEncrypt(hKey, (PUCHAR)in, 16, nullptr, nullptr, 0, out, 16, &done, 0)
+            : BCryptDecrypt(hKey, (PUCHAR)in, 16, nullptr, nullptr, 0, out, 16, &done, 0);
+        ok = st == 0 && done == 16;
+    }
+    if (hKey)
+        BCryptDestroyKey(hKey);
+    if (alg)
+        BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+#else
+    AES_KEY aesKey;
+    if (encrypt) {
+        if (AES_set_encrypt_key(key, 128, &aesKey) != 0)
+            return false;
+        AES_encrypt(in, out, &aesKey);
+    } else {
+        if (AES_set_decrypt_key(key, 128, &aesKey) != 0)
+            return false;
+        AES_decrypt(in, out, &aesKey);
+    }
+    return true;
+#endif
+}
+} // namespace
+
 QByteArray BLEUtils::e(const QByteArray &key, const QByteArray &data)
 {
     if (key.size() != 16 || data.size() != 16)
@@ -67,15 +115,12 @@ QByteArray BLEUtils::e(const QByteArray &key, const QByteArray &data)
     QByteArray reversedData(data);
     std::reverse(reversedData.begin(), reversedData.end());
 
-    // Set up AES encryption
-    AES_KEY aesKey;
-    if (AES_set_encrypt_key(reinterpret_cast<const unsigned char *>(reversedKey.constData()), 128, &aesKey) != 0)
+    unsigned char out[16];
+    if (!aes128Block(reinterpret_cast<const unsigned char *>(reversedKey.constData()),
+                     reinterpret_cast<const unsigned char *>(reversedData.constData()), out, true))
     {
         return QByteArray();
     }
-
-    unsigned char out[16];
-    AES_encrypt(reinterpret_cast<const unsigned char *>(reversedData.constData()), out, &aesKey);
 
     // Convert output to QByteArray and reverse it
     QByteArray result(reinterpret_cast<char *>(out), 16);
@@ -115,21 +160,14 @@ QByteArray BLEUtils::decryptLastBytes(const QByteArray &data, const QByteArray &
     // Extract the last 16 bytes
     QByteArray block = data.right(16);
 
-    // Set up AES decryption key (use key directly, no reversal)
-    AES_KEY aesKey;
-    if (AES_set_decrypt_key(reinterpret_cast<const unsigned char *>(key.constData()), 128, &aesKey) != 0)
+    // AES-CBC with a zero IV over a single block == AES-ECB decrypt
+    unsigned char out[16];
+    if (!aes128Block(reinterpret_cast<const unsigned char *>(key.constData()),
+                     reinterpret_cast<const unsigned char *>(block.constData()), out, false))
     {
-        qDebug() << "Failed to set AES decryption key";
+        qDebug() << "AES decryption failed";
         return QByteArray();
     }
-
-    unsigned char out[16];
-    unsigned char iv[16];
-    memset(iv, 0, 16); // Zero IV for CBC mode
-
-    // Perform AES decryption using CBC mode with zero IV
-    // AES_cbc_encrypt is used for both encryption and decryption depending on the key schedule
-    AES_cbc_encrypt(reinterpret_cast<const unsigned char *>(block.constData()), out, 16, &aesKey, iv, AES_DECRYPT);
 
     // Convert output to QByteArray (no reversal)
     QByteArray result(reinterpret_cast<char *>(out), 16);
